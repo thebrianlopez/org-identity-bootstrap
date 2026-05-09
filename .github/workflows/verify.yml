@@ -1,0 +1,78 @@
+name: verify-cloud-identity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# id-token: write is required for OIDC token issuance.
+# Without it GitHub will not issue the JWT that AWS STS and GCP WIF exchange for credentials.
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  verify:
+    name: Verify OIDC federation (AWS + GCP)
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      # --- AWS ---
+      # Exchanges the GitHub OIDC JWT for STS session credentials.
+      # No AWS_ACCESS_KEY_ID or AWS_SECRET_ACCESS_KEY is involved.
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_ROLE_ARN }}
+          aws-region: us-east-1
+          role-session-name: github-verify-${{ github.run_id }}
+
+      - name: Verify AWS identity
+        run: |
+          aws sts get-caller-identity
+          echo "AWS authentication successful"
+
+      - name: List IAM OIDC providers (read-only check)
+        run: aws iam list-open-id-connect-providers --query 'OpenIDConnectProviderList[].Arn'
+
+      # --- GCP ---
+      # Exchanges the GitHub OIDC JWT for a GCP access token via WIF.
+      # No service account key JSON is involved.
+      - name: Authenticate to GCP
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v2
+
+      - name: Verify GCP identity
+        run: |
+          gcloud auth list
+          echo "GCP authentication successful"
+
+      - name: List GCP Workload Identity pools (read-only check)
+        run: |
+          PROJECT_ID=$(gcloud config get-value project)
+          gcloud iam workload-identity-pools list --location=global --project="$PROJECT_ID"
+
+      # --- GitHub (automatic via GITHUB_TOKEN) ---
+      - name: Verify GitHub identity
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh api /repos/${{ github.repository }} --jq '.full_name'
+          echo "GitHub authentication successful"
+
+      - name: Summary
+        run: |
+          echo "### Identity verification passed" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "| Cloud | Method | Static credentials |" >> $GITHUB_STEP_SUMMARY
+          echo "|-------|--------|--------------------|" >> $GITHUB_STEP_SUMMARY
+          echo "| AWS | OIDC AssumeRoleWithWebIdentity | None |" >> $GITHUB_STEP_SUMMARY
+          echo "| GCP | Workload Identity Federation | None |" >> $GITHUB_STEP_SUMMARY
+          echo "| GitHub | GITHUB_TOKEN (automatic) | None |" >> $GITHUB_STEP_SUMMARY
