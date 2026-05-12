@@ -26,28 +26,61 @@ This repo wires the correct pattern: GitHub's built-in OIDC provider issues a sh
 
 ## Architecture
 
+```mermaid
+graph TB
+    subgraph GH["GitHub Actions Workflow"]
+        OIDC["permissions:<br/>id-token: write<br/>contents: read"]
+    end
+
+    GH -- "OIDC JWT<br/>(repo, branch, workflow claims)" --> STS
+    GH -- "OIDC JWT<br/>(repo, branch, workflow claims)" --> WIF
+
+    subgraph AWS["AWS"]
+        STS["STS<br/>AssumeRoleWithWebIdentity"]
+        STS --> ROLE["Scoped IAM Role<br/>1h session"]
+        STS -.-> CT["CloudTrail<br/>sourceIdentity = repo:branch"]
+    end
+
+    subgraph GCP["GCP"]
+        WIF["Workload Identity Federation<br/>Pool + Provider"]
+        WIF --> SA["Service Account Token<br/>1h lifetime"]
+        WIF -.-> AL["Cloud Audit Logs<br/>SA impersonation"]
+    end
 ```
-┌─────────────────────────────────────────────────────────┐
-│  GitHub Actions workflow                                 │
-│                                                         │
-│  permissions:                                           │
-│    id-token: write   ◄── required for OIDC              │
-│    contents: read                                       │
-└────────────────┬────────────────────────────────────────┘
-                 │ OIDC JWT (repo, branch, workflow claims)
-        ┌────────┴────────┐
-        │                 │
-        ▼                 ▼
-┌───────────────┐  ┌──────────────────┐
-│  AWS STS      │  │  GCP WIF         │
-│               │  │                  │
-│  Validates    │  │  Validates JWT   │
-│  JWT against  │  │  against pool    │
-│  OIDC provider│  │  provider rules  │
-│               │  │                  │
-│  Returns STS  │  │  Returns SA      │
-│  session creds│  │  access token    │
-└───────────────┘  └──────────────────┘
+
+### Token Exchange Flow
+
+```mermaid
+sequenceDiagram
+    participant GH as GitHub Actions
+    participant JWT as GitHub OIDC Provider
+    participant STS as AWS STS
+    participant WIF as GCP WIF
+
+    GH->>JWT: Request OIDC token (id-token: write)
+    JWT-->>GH: Short-lived JWT with repo/branch/workflow claims
+
+    par AWS credential exchange
+        GH->>STS: AssumeRoleWithWebIdentity(JWT)
+        STS->>STS: Validate against OIDC provider + trust policy conditions
+        STS-->>GH: Temporary STS credentials (1h)
+    and GCP credential exchange
+        GH->>WIF: Exchange JWT for SA token
+        WIF->>WIF: Validate against pool provider + attribute_condition
+        WIF-->>GH: SA access token (1h)
+    end
+```
+
+### Module Dependency
+
+```mermaid
+graph LR
+    A[aws-github-oidc] --> |provisions| B["OIDC Provider<br/>+ IAM Role"]
+    C[gcp-workload-identity] --> |provisions| D["WIF Pool/Provider<br/>+ Service Account"]
+    E[github-org-settings] --> |provisions| F["Branch Protection<br/>+ Secret Scanning"]
+
+    B -.-> |trusts| G["token.actions.githubusercontent.com"]
+    D -.-> |trusts| G
 ```
 
 **Token lifetime:** AWS STS sessions default to 1 hour. GCP WIF tokens are valid for 1 hour. Neither is stored after the workflow completes.
